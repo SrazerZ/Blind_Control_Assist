@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#090d16" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  <title>Blind Assist AI</title>
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+  <style>
+    :root {
+      --bg: #090d16;
+      --surface: rgba(15, 23, 42, 0.78);
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --safe: #22c55e;
+      --danger: #ef4444;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+
+    body {
+      font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100dvh;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .stage {
+      position: fixed;
+      inset: 0;
+      background: #000;
+    }
+    video, canvas#overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    canvas#prep { display: none; }
+
+    .topbar {
+      position: fixed;
+      top: max(14px, env(safe-area-inset-top));
+      left: 16px;
+      right: 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      z-index: 10;
+      pointer-events: none;
+    }
+    .pill {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: var(--surface);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+      transition: background 0.25s, box-shadow 0.25s;
+    }
+    .dot.live { background: var(--safe); box-shadow: 0 0 10px var(--safe); }
+    .dot.load { background: #f59e0b; box-shadow: 0 0 10px #f59e0b; }
+    .dot.err  { background: var(--danger); box-shadow: 0 0 10px var(--danger); }
+
+    .icon-btn {
+      pointer-events: auto;
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      color: var(--text);
+      font-size: 17px;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+    }
+    .icon-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+
+    .dock {
+      position: fixed;
+      left: 14px;
+      right: 14px;
+      bottom: max(16px, env(safe-area-inset-bottom));
+      z-index: 10;
+      background: var(--surface);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 16px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+      transition: border-color 0.25s, background 0.25s;
+    }
+    .dock.danger {
+      background: rgba(127, 29, 29, 0.84);
+      border-color: rgba(239, 68, 68, 0.55);
+    }
+
+    .status-wrap { margin-bottom: 14px; }
+    .status-title { font-size: 18px; font-weight: 700; line-height: 1.25; }
+    .status-sub { margin-top: 4px; font-size: 13px; color: var(--muted); }
+    .dock.danger .status-sub { color: #fecaca; }
+
+    .actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .btn {
+      border: none;
+      border-radius: 14px;
+      padding: 15px 14px;
+      font-size: 15px;
+      font-weight: 700;
+      color: #fff;
+      cursor: pointer;
+    }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn-primary {
+      grid-column: span 2;
+      background: linear-gradient(135deg, #0284c7, #2563eb);
+    }
+    .btn-primary.active {
+      grid-column: span 1;
+      background: rgba(239, 68, 68, 0.9);
+    }
+    .btn-speak {
+      display: none;
+      background: rgba(34, 197, 94, 0.9);
+    }
+    .btn-speak.show { display: block; }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="overlay"></canvas>
+    <canvas id="prep" width="320" height="320"></canvas>
+  </div>
+
+  <div class="topbar">
+    <div class="pill">
+      <span id="statusDot" class="dot load"></span>
+      <span id="statusBadge">Memuat AI...</span>
+    </div>
+    <button id="btnFlip" class="icon-btn" title="Ganti Kamera" disabled>🔄</button>
+  </div>
+
+  <div id="dock" class="dock">
+    <div class="status-wrap">
+      <div id="statusTitle" class="status-title">Blind Assist AI</div>
+      <div id="statusSub" class="status-sub">Menyiapkan model deteksi di perangkat Anda...</div>
+    </div>
+    <div class="actions">
+      <button id="btnStart" class="btn btn-primary" disabled>Memuat Model...</button>
+      <button id="btnSpeak" class="btn btn-speak">🔊 Bacakan</button>
+    </div>
+  </div>
+
+  <script>
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
+    }
+
+    const INPUT_SIZE = 320;
+    const CONF_THRESH = 0.32;
+    const IOU_THRESH = 0.45;
+    const A_COEF = 391.8833;
+    const B_COEF = -0.005;
+    const REF_HEIGHT_M = 0.85;
+    const DANGER_DIST_M = 3.0;
+    const SAFE_WARN_DIST_M = 1.5;
+    const TTS_COOLDOWN_MS = 2500;
+
+    const COCO_CLASSES = [
+      "person","bicycle","car","motorcycle","airplane","bus","train","truck","boat",
+      "traffic light","fire hydrant","stop sign","parking meter","bench","bird","cat",
+      "dog","horse","sheep","cow","elephant","bear","zebra","giraffe","backpack",
+      "umbrella","handbag","tie","suitcase","frisbee","skis","snowboard","sports ball",
+      "kite","baseball bat","baseball glove","skateboard","surfboard","tennis racket",
+      "bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple",
+      "sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair",
+      "couch","potted plant","bed","dining table","toilet","tv","laptop","mouse",
+      "remote","keyboard","cell phone","microwave","oven","toaster","sink",
+      "refrigerator","book","clock","vase","scissors","teddy bear","hair drier","toothbrush"
+    ];
+
+    const LABEL_MAP = {
+      "car": ["mobil", true], "motorcycle": ["motor", true], "bicycle": ["sepeda", true],
+      "bus": ["bus", true], "truck": ["truk", true], "train": ["kereta", true],
+      "traffic light": ["lampu lalu lintas", true], "fire hydrant": ["hidran", true],
+      "stop sign": ["rambu stop", true], "dog": ["anjing", true],
+      "scissors": ["gunting", true], "knife": ["pisau", true],
+      "person": ["orang", false], "chair": ["kursi", false], "couch": ["sofa", false],
+      "bed": ["kasur", false], "dining table": ["meja", false], "bench": ["bangku", false],
+      "tv": ["televisi", false], "laptop": ["laptop", false], "cell phone": ["ponsel", false],
+      "keyboard": ["keyboard", false], "mouse": ["mouse", false], "backpack": ["tas", false],
+      "handbag": ["tas tangan", false], "suitcase": ["koper", false], "bottle": ["botol", false],
+      "cup": ["gelas", false], "bowl": ["mangkuk", false], "book": ["buku", false],
+      "potted plant": ["tanaman", false], "refrigerator": ["kulkas", false],
+      "umbrella": ["payung", false], "clock": ["jam", false], "cat": ["kucing", false]
+    };
+
+    const REAL_HEIGHT_M = {
+      "orang": 1.65, "kursi": 0.85, "sofa": 0.85, "kasur": 0.60, "meja": 0.75,
+      "bangku": 0.50, "mobil": 1.50, "motor": 1.10, "sepeda": 1.05, "bus": 3.00,
+      "truk": 2.80, "kereta": 3.50, "lampu lalu lintas": 2.50, "hidran": 0.75,
+      "rambu stop": 2.00, "anjing": 0.55, "kucing": 0.30, "gunting": 0.18,
+      "pisau": 0.22, "televisi": 0.60, "laptop": 0.28, "ponsel": 0.15,
+      "keyboard": 0.16, "mouse": 0.05, "tas": 0.45, "tas tangan": 0.35,
+      "koper": 0.65, "botol": 0.25, "gelas": 0.12, "mangkuk": 0.10,
+      "buku": 0.24, "tanaman": 0.60, "kulkas": 1.70, "payung": 0.85, "jam": 0.30
+    };
+
+    const REAL_WIDTH_M = {
+      "orang": 0.50, "kursi": 0.55, "sofa": 1.60, "kasur": 1.50, "meja": 1.00,
+      "bangku": 1.10, "mobil": 1.80, "motor": 0.75, "sepeda": 0.60, "bus": 2.50,
+      "truk": 2.40, "televisi": 0.95, "laptop": 0.35, "ponsel": 0.08,
+      "tas": 0.35, "botol": 0.08, "gelas": 0.08
+    };
+
+    const video = document.getElementById("video");
+    const overlay = document.getElementById("overlay");
+    const octx = overlay.getContext("2d");
+    const prep = document.getElementById("prep");
+    const pctx = prep.getContext("2d", { willReadFrequently: true });
+
+    const statusDot = document.getElementById("statusDot");
+    const statusBadge = document.getElementById("statusBadge");
+    const dock = document.getElementById("dock");
+    const statusTitle = document.getElementById("statusTitle");
+    const statusSub = document.getElementById("statusSub");
+    const btnStart = document.getElementById("btnStart");
+    const btnSpeak = document.getElementById("btnSpeak");
+    const btnFlip = document.getElementById("btnFlip");
+
+    let session = null;
+    let stream = null;
+    let running = false;
+    let facingMode = "environment";
+    let lastObjects = [];
+    let isSpeaking = false;
+    let lastSpeakEndTime = 0;
+
+    async function loadModel() {
+      try {
+        ort.env.wasm.numThreads = 1;
+        session = await ort.InferenceSession.create("./yolov8n.onnx", {
+          executionProviders: ["webgl", "wasm"]
+        });
+        statusDot.className = "dot";
+        statusBadge.textContent = "Siap (Offline AI)";
+        statusSub.textContent = "100% berjalan di HP Anda. Ketuk Mulai untuk mendeteksi.";
+        btnStart.textContent = "Mulai Deteksi";
+        btnStart.disabled = false;
+      } catch (err) {
+        statusDot.className = "dot err";
+        statusBadge.textContent = "Gagal Muat AI";
+        statusSub.textContent = "Error: " + err.message;
+      }
+    }
+
+    function speakText(text, force = false) {
+      if (!text || !("speechSynthesis" in window)) return;
+      const now = Date.now();
+      if (!force) {
+        if (isSpeaking || window.speechSynthesis.speaking) return;
+        if (now - lastSpeakEndTime < TTS_COOLDOWN_MS) return;
+      } else {
+        window.speechSynthesis.cancel();
+      }
+      isSpeaking = true;
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = "id-ID";
+      utter.rate = 1.05;
+      utter.onend = () => { isSpeaking = false; lastSpeakEndTime = Date.now(); };
+      utter.onerror = () => { isSpeaking = false; lastSpeakEndTime = Date.now(); };
+      window.speechSynthesis.speak(utter);
+    }
+
+    function estimateDistance(hPx, wPx, x, y, fw, fh, label) {
+      const shortSide = Math.min(fw, fh) || 480;
+      const scaleRef = 480.0 / shortSide;
+      const hS = hPx * scaleRef;
+      const wS = wPx * scaleRef;
+      const xS = x * scaleRef;
+      const yS = y * scaleRef;
+      const fwS = fw * scaleRef;
+      const fhS = fh * scaleRef;
+
+      if (hS <= 0) return 999.0;
+      const objH = REAL_HEIGHT_M[label] ?? REF_HEIGHT_M;
+      const dH = Math.max(0.01, (A_COEF * (objH / REF_HEIGHT_M)) * (1.0 / hS) + B_COEF);
+
+      const vClip = (yS <= 8) || (yS + hS >= fhS - 8);
+      const hClip = (xS <= 8) || (xS + wS >= fwS - 8);
+      if (vClip && wS > 0 && !hClip) {
+        const objW = REAL_WIDTH_M[label] ?? (objH * 0.6);
+        const dW = Math.max(0.01, (A_COEF * (objW / REF_HEIGHT_M)) * (1.0 / wS) + B_COEF);
+        return Math.min(dH, dW);
+      }
+      if (vClip && hClip && (hS * Math.max(wS, 1)) >= 0.65 * (fwS * fhS)) {
+        return Math.min(dH, 0.5);
+      }
+      return dH;
+    }
+
+    function iou(a, b) {
+      const x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y);
+      const x2 = Math.min(a.x + a.w, b.x + b.w), y2 = Math.min(a.y + a.h, b.y + b.h);
+      const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+      const union = a.w * a.h + b.w * b.h - inter;
+      return union > 0 ? inter / union : 0;
+    }
+
+    function decodeYolo(data, srcW, srcH) {
+      const numAnchors = 2100;
+      const numClasses = 80;
+      const scaleX = srcW / INPUT_SIZE;
+      const scaleY = srcH / INPUT_SIZE;
+      const candidates = [];
+
+      for (let i = 0; i < numAnchors; i++) {
+        let maxScore = 0;
+        let maxCls = -1;
+        for (let c = 0; c < numClasses; c++) {
+          const score = data[(4 + c) * numAnchors + i];
+          if (score > maxScore) {
+            maxScore = score;
+            maxCls = c;
+          }
+        }
+        if (maxScore < CONF_THRESH || maxCls < 0) continue;
+
+        const cx = data[0 * numAnchors + i] * scaleX;
+        const cy = data[1 * numAnchors + i] * scaleY;
+        const w  = data[2 * numAnchors + i] * scaleX;
+        const h  = data[3 * numAnchors + i] * scaleY;
+        const x  = Math.max(0, cx - w / 2);
+        const y  = Math.max(0, cy - h / 2);
+
+        const rawName = COCO_CLASSES[maxCls] || `obj_${maxCls}`;
+        const mapped = LABEL_MAP[rawName];
+        const label = mapped ? mapped[0] : rawName;
+        const isDanger = mapped ? mapped[1] : false;
+
+        candidates.push({ x, y, w, h, conf: maxScore, label, is_danger: isDanger });
+      }
+
+      candidates.sort((a, b) => b.conf - a.conf);
+      const kept = [];
+      for (const cand of candidates) {
+        if (kept.every((k) => iou(cand, k) < IOU_THRESH)) {
+          cand.distance_m = Number(estimateDistance(cand.h, cand.w, cand.x, cand.y, srcW, srcH, cand.label).toFixed(2));
+          kept.push(cand);
+          if (kept.length >= 5) break;
+        }
+      }
+      kept.sort((a, b) => a.distance_m - b.distance_m);
+      return kept;
+    }
+
+    function prepareInputTensor() {
+      pctx.drawImage(video, 0, 0, INPUT_SIZE, INPUT_SIZE);
+      const imgData = pctx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE).data;
+      const size = INPUT_SIZE * INPUT_SIZE;
+      const floatData = new Float32Array(3 * size);
+      for (let i = 0; i < size; i++) {
+        const p = i * 4;
+        floatData[i] = imgData[p] / 255.0;
+        floatData[size + i] = imgData[p + 1] / 255.0;
+        floatData[2 * size + i] = imgData[p + 2] / 255.0;
+      }
+      return new ort.Tensor("float32", floatData, [1, 3, INPUT_SIZE, INPUT_SIZE]);
+    }
+
+    function drawBoxes(objects, srcW, srcH) {
+      const rect = overlay.getBoundingClientRect();
+      if (overlay.width !== rect.width || overlay.height !== rect.height) {
+        overlay.width = rect.width;
+        overlay.height = rect.height;
+      }
+      octx.clearRect(0, 0, overlay.width, overlay.height);
+
+      const scaleX = overlay.width / srcW;
+      const scaleY = overlay.height / srcH;
+
+      objects.forEach((obj, idx) => {
+        const x = obj.x * scaleX;
+        const y = obj.y * scaleY;
+        const w = obj.w * scaleX;
+        const h = obj.h * scaleY;
+        const color = obj.is_danger ? "#ef4444" : (idx === 0 ? "#38bdf8" : "#22c55e");
+
+        octx.strokeStyle = color;
+        octx.lineWidth = idx === 0 || obj.is_danger ? 3 : 2;
+        octx.beginPath();
+        octx.roundRect(x, y, w, h, 8);
+        octx.stroke();
+
+        const label = `${obj.label} · ${obj.distance_m.toFixed(1)}m`;
+        octx.font = "600 13px Inter, system-ui, sans-serif";
+        const tw = octx.measureText(label).width + 14;
+        const py = Math.max(6, y - 28);
+        octx.fillStyle = color;
+        octx.beginPath();
+        octx.roundRect(x, py, tw, 22, 6);
+        octx.fill();
+        octx.fillStyle = "#fff";
+        octx.fillText(label, x + 7, py + 15);
+      });
+    }
+
+    function updateDockAndSpeak(objects, ms) {
+      if (!objects.length) {
+        dock.classList.remove("danger");
+        statusTitle.textContent = "Jalur Terlihat Aman";
+        statusSub.textContent = `On-Device AI · ${ms.toFixed(0)} ms`;
+        return;
+      }
+      const top = objects[0];
+      const hasDanger = objects.some((o) => o.is_danger && o.distance_m < DANGER_DIST_M);
+      dock.classList.toggle("danger", hasDanger);
+      const tag = top.is_danger ? "Bahaya" : "Aman";
+      statusTitle.textContent = `${top.label.charAt(0).toUpperCase() + top.label.slice(1)} · ${top.distance_m.toFixed(1)} m`;
+      statusSub.textContent = `${tag} · ${objects.length} objek · ${ms.toFixed(0)} ms`;
+
+      for (const obj of objects) {
+        if (obj.is_danger && obj.distance_m < DANGER_DIST_M) {
+          speakText(`Awas, ada ${obj.label} di depan, jarak ${obj.distance_m.toFixed(1)} meter.`, false);
+          if ("vibrate" in navigator) navigator.vibrate([180, 80, 180]);
+          return;
+        }
+      }
+      for (const obj of objects) {
+        if (!obj.is_danger && obj.distance_m < SAFE_WARN_DIST_M) {
+          speakText(`Hati-hati, ${obj.label} di depan, jarak ${obj.distance_m.toFixed(1)} meter.`, false);
+          return;
+        }
+      }
+    }
+
+    async function detectLoop() {
+      if (!running || !session) return;
+      if (video.readyState >= 2 && video.videoWidth > 0) {
+        const t0 = performance.now();
+        try {
+          const tensor = prepareInputTensor();
+          const outMap = await session.run({ [session.inputNames[0]]: tensor });
+          const outTensor = outMap[session.outputNames[0]];
+          const objects = decodeYolo(outTensor.data, video.videoWidth, video.videoHeight);
+          const ms = performance.now() - t0;
+          lastObjects = objects;
+          drawBoxes(objects, video.videoWidth, video.videoHeight);
+          updateDockAndSpeak(objects, ms);
+        } catch (err) {
+          console.error(err);
+        }
+      }
+      if (running) requestAnimationFrame(detectLoop);
+    }
+
+    async function startCamera() {
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        alert("Browser memblokir kamera karena bukan HTTPS.");
+        return false;
+      }
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: facingMode }, width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      return true;
+    }
+
+    btnStart.addEventListener("click", async () => {
+      if (running) {
+        running = false;
+        if (stream) stream.getTracks().forEach((t) => t.stop());
+        octx.clearRect(0, 0, overlay.width, overlay.height);
+        dock.classList.remove("danger");
+        statusTitle.textContent = "Blind Assist AI";
+        statusSub.textContent = "100% berjalan di HP Anda. Ketuk Mulai untuk mendeteksi.";
+        btnStart.textContent = "Mulai Deteksi";
+        btnStart.classList.remove("active");
+        btnSpeak.classList.remove("show");
+        btnFlip.disabled = true;
+        statusDot.className = "dot";
+        statusBadge.textContent = "Siap (Offline AI)";
+        return;
+      }
+      try {
+        const ok = await startCamera();
+        if (!ok) return;
+        running = true;
+        speakText("Kamera aktif, silakan arahkan ke depan.", true);
+        statusDot.className = "dot live";
+        statusBadge.textContent = "Aktif (Lokal)";
+        btnStart.textContent = "Berhenti";
+        btnStart.classList.add("active");
+        btnSpeak.classList.add("show");
+        btnFlip.disabled = false;
+        detectLoop();
+      } catch (err) {
+        alert("Gagal membuka kamera: " + err.message);
+      }
+    });
+
+    btnSpeak.addEventListener("click", () => {
+      if (!lastObjects.length) {
+        speakText("Tidak ada objek terdeteksi.", true);
+        return;
+      }
+      const parts = lastObjects.slice(0, 3).map((o) => {
+        const st = o.is_danger ? "berbahaya" : "aman";
+        return `${o.label}, ${st}, jarak ${o.distance_m.toFixed(1)} meter`;
+      });
+      speakText("Terdeteksi: " + parts.join(". ") + ".", true);
+    });
+
+    btnFlip.addEventListener("click", async () => {
+      facingMode = facingMode === "environment" ? "user" : "environment";
+      if (running) await startCamera();
+    });
+
+    loadModel();
+  </script>
+</body>
+</html>
